@@ -1,0 +1,213 @@
+import bpy
+from bpy_extras.io_utils import ImportHelper
+import os
+import glob
+import numpy as np
+
+try:
+    import openvdb as vdb
+    HAS_VDB = True
+except ImportError:
+    HAS_VDB = False
+
+
+# Tune these three. Numbers chosen from the diagnostic output you shared.
+DENSITY_CUTOFF = 0.01   # values below this are advection noise — Ignite itself clips at 0.01
+TEMP_CUTOFF    = 0.01
+TEMP_TO_KELVIN = 2500.0 # peak temp ~0.64 × 2500 ≈ 1600 K  (orange-yellow fire)
+
+
+class ImportAndConvertRawVolume(bpy.types.Operator, ImportHelper):
+    """Select any .raw file in the sequence directory to begin conversion"""
+    bl_idname = "import_volume.raw_to_vdb_sequence"
+    bl_label = "Convert RAW & Import VDB"
+
+    filter_glob: bpy.props.StringProperty(
+        default="*.raw",
+        options={'HIDDEN'},
+    )
+
+    def execute(self, context):
+        if not HAS_VDB:
+            self.report({'ERROR'}, "Blender's internal openvdb module is missing.")
+            return {'CANCELLED'}
+
+        filename = os.path.basename(self.filepath)
+        if not filename.startswith("volcanic_ash_"):
+            self.report({'ERROR'}, "Selection must start with 'volcanic_ash_'")
+            return {'CANCELLED'}
+
+        folder_path = os.path.dirname(self.filepath)
+        raw_files = sorted(glob.glob(os.path.join(folder_path, "volcanic_ash_*.raw")))
+
+        if not raw_files:
+            self.report({'WARNING'}, "No matching 'volcanic_ash_*.raw' files found.")
+            return {'CANCELLED'}
+
+        self.report({'INFO'}, f"Processing {len(raw_files)} files...")
+        print(f"\n[IGNITE→VDB] converting {len(raw_files)} files  "
+              f"(density cutoff={DENSITY_CUTOFF}, temp×{TEMP_TO_KELVIN} K)\n")
+
+        vdb_files = []
+        conversion_errors = False
+
+        for filepath in raw_files:
+            vdb_filename = filepath.replace('.raw', '.vdb')
+            vdb_files.append(vdb_filename)
+
+            try:
+                with open(filepath, "rb") as f:
+                    res = np.frombuffer(f.read(12), dtype=np.int32)
+                    if len(res) != 3:
+                        print(f"[skip] invalid header: {os.path.basename(filepath)}")
+                        conversion_errors = True
+                        vdb_files.pop()
+                        continue
+
+                    voxels = res[0] * res[1] * res[2]
+                    density = np.frombuffer(f.read(voxels * 4), dtype=np.float32).copy()
+                    temp    = np.frombuffer(f.read(voxels * 4), dtype=np.float32).copy()
+
+                # strip sub-threshold advection noise (makes VDB sparser + silhouette cleaner)
+                density[density < DENSITY_CUTOFF] = 0.0
+                temp[temp       < TEMP_CUTOFF]    = 0.0
+
+                # bring normalized temperature into Kelvin for blackbody
+                temp *= TEMP_TO_KELVIN
+
+                density = np.ascontiguousarray(
+                    density.reshape((res[2], res[1], res[0])), dtype=np.float64
+                )
+                temp = np.ascontiguousarray(
+                    temp.reshape((res[2], res[1], res[0])), dtype=np.float64
+                )
+
+                d_grid = vdb.FloatGrid()
+                d_grid.copyFromArray(density)
+                d_grid.name = 'density'
+
+                t_grid = vdb.FloatGrid()
+                t_grid.copyFromArray(temp)
+                t_grid.name = 'temperature'
+
+                vdb.write(vdb_filename, grids=[d_grid, t_grid])
+
+            except Exception as e:
+                print(f"[FAIL] {filepath}: {e}")
+                conversion_errors = True
+                if vdb_filename in vdb_files:
+                    vdb_files.remove(vdb_filename)
+                continue
+
+        if conversion_errors:
+            self.report({'WARNING'}, "Some files failed — see System Console.")
+
+        if not vdb_files:
+            self.report({'ERROR'}, "No files converted. Import aborted.")
+            return {'CANCELLED'}
+
+        files_prop = [{"name": os.path.basename(f)} for f in vdb_files]
+        bpy.ops.object.select_all(action='DESELECT')
+        bpy.ops.object.volume_import(
+            filepath=vdb_files[0],
+            directory=folder_path,
+            files=files_prop,
+        )
+
+        imported_volume = context.active_object
+        if imported_volume and imported_volume.type == 'VOLUME':
+            build_fire_shader(imported_volume)
+            if len(vdb_files) > bpy.context.scene.frame_end:
+                bpy.context.scene.frame_end = len(vdb_files)
+            self.report({'INFO'}, f"Imported {len(vdb_files)} frames with fire shader.")
+        else:
+            self.report({'WARNING'}, "Converted, but import failed to select object.")
+
+        return {'FINISHED'}
+
+
+def build_fire_shader(obj):
+    """
+    Smoke colour from scattering + fire glow from blackbody, both driven by the
+    same temperature attribute. Cold voxels scatter as grey smoke; hot voxels
+    emit via blackbody because temperature is now in Kelvin.
+    """
+    mat = bpy.data.materials.new(name="VDB_Fire_Shader")
+    mat.use_nodes = True
+
+    if not obj.data.materials:
+        obj.data.materials.append(mat)
+    else:
+        obj.data.materials[0] = mat
+
+    nt = mat.node_tree
+    nodes = nt.nodes
+    links = nt.links
+    nodes.clear()
+
+    # Layout: Attribute → Map Range → ColorRamp → Principled Volume → Output
+    attr = nodes.new('ShaderNodeAttribute')
+    attr.location = (-800, 0)
+    attr.attribute_name = 'temperature'
+
+    # Normalize Kelvin range back to 0..1 for the ramp
+    map_range = nodes.new('ShaderNodeMapRange')
+    map_range.location = (-600, 0)
+    map_range.inputs['From Min'].default_value = 0.0
+    map_range.inputs['From Max'].default_value = TEMP_TO_KELVIN  # matches the conversion scale
+    map_range.inputs['To Min'].default_value = 0.0
+    map_range.inputs['To Max'].default_value = 1.0
+    map_range.clamp = True
+
+    # Smoke-to-flame colour ramp (dark grey → grey → orange, for scattering)
+    ramp = nodes.new('ShaderNodeValToRGB')
+    ramp.location = (-400, 0)
+    cr = ramp.color_ramp
+    cr.elements[0].position = 0.0
+    cr.elements[0].color = (0.04, 0.04, 0.04, 1.0)    # cold smoke — near black
+    cr.elements[1].position = 1.0
+    cr.elements[1].color = (1.0, 0.55, 0.2, 1.0)      # hot — orange tint
+    # add an intermediate grey so low-density smoke isn't pure black
+    mid = cr.elements.new(0.3)
+    mid.color = (0.25, 0.25, 0.25, 1.0)
+
+    vol = nodes.new('ShaderNodeVolumePrincipled')
+    vol.location = (-100, 0)
+    vol.inputs['Density'].default_value = 4.0
+    vol.inputs['Anisotropy'].default_value = 0.2
+    vol.inputs['Blackbody Intensity'].default_value = 1.0
+    vol.inputs['Emission Strength'].default_value = 0.0   # rely on blackbody only
+
+    # attach grid names (these are node properties in 4.x/5.x)
+    try:
+        vol.density_attribute = 'density'
+        vol.temperature_attribute = 'temperature'
+    except AttributeError:
+        pass
+
+    out = nodes.new('ShaderNodeOutputMaterial')
+    out.location = (200, 0)
+
+    links.new(attr.outputs['Fac'], map_range.inputs['Value'])
+    links.new(map_range.outputs['Result'], ramp.inputs['Fac'])
+    links.new(ramp.outputs['Color'], vol.inputs['Color'])
+    links.new(vol.outputs['Volume'], out.inputs['Volume'])
+
+
+def menu_func_import(self, context):
+    self.layout.operator(ImportAndConvertRawVolume.bl_idname,
+                         text="RAW to VDB Volume Sequence")
+
+
+def register():
+    bpy.utils.register_class(ImportAndConvertRawVolume)
+    bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
+
+
+def unregister():
+    bpy.utils.unregister_class(ImportAndConvertRawVolume)
+    bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
+
+
+if __name__ == "__main__":
+    register()
